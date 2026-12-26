@@ -11,83 +11,13 @@ on:
         description: "Relative path to the OpenTofu root stack directory"
         required: true
         type: string
-      environment_plan:
-        description: "GitHub Environment name holding read-only plan credentials"
-        required: false
-        type: string
-        default: "plan"
-      environment_apply:
-        description: "GitHub Environment name holding read-write apply credentials"
-        required: false
-        type: string
-        default: "apply"
       aws_region:
         description: "AWS region for OIDC STS and S3/KMS state backend"
         required: false
         type: string
         default: "us-east-1"
-      tofu_version:
-        description: "OpenTofu version to install"
-        required: false
-        type: string
-        default: "1.12.0"
-      tflint_version:
-        description: "TFLint version to install"
-        required: false
-        type: string
-        default: "0.66.0"
-      trivy_severity:
-        description: "Trivy config scan severity gate"
-        required: false
-        type: string
-        default: "HIGH,CRITICAL"
-      conftest_version:
-        description: "Conftest version to install"
-        required: false
-        type: string
-        default: "0.71.1"
-      policy_dir:
-        description: "Optional path to Rego policies (falls back to built-in destructive-change guard)"
-        required: false
-        type: string
-        default: ""
-      allow_destructive:
-        description: "Explicitly permit destructive changes (delete/replace) on stateful resources"
-        required: false
-        type: boolean
-        default: false
-      lock_action:
-        description: "Lock action for lock-ops mode: inspect or force-unlock"
-        required: false
-        type: string
-        default: "inspect"
-      lock_id:
-        description: "Lock ID required when lock_action is force-unlock"
-        required: false
-        type: string
-        default: ""
-      pr_number:
-        description: "Pull request number for sticky PR summary comments"
-        required: false
-        type: string
-        default: ""
-      caller_workflow:
-        description: "Caller workflow filename used to look up saved plan artifacts on apply"
-        required: false
-        type: string
-        default: "infra.yml"
-      extra_tf_var_name:
-        description: "Optional TF_VAR_<name> target for extra_secret input"
-        required: false
-        type: string
-        default: ""
-      aws_role_arn_plan:
-        description: "AWS IAM role ARN for read-only plan and lockfile access"
-        required: false
-        type: string
-        default: ""
-      aws_role_arn_apply:
-        description: "AWS IAM role ARN for read-write apply"
+      aws_role_arn:
+        description: "AWS IAM role ARN for OIDC STS (RO role for pr-check/drift, RW role for apply/lock-ops)"
         required: false
         type: string
         default: ""
@@ -96,6 +26,26 @@ on:
         required: false
         type: string
         default: ""
+      pr_number:
+        description: "Pull request number for sticky PR summary comments"
+        required: false
+        type: string
+        default: ""
+      allow_destructive:
+        description: "Explicitly permit destructive changes (delete/replace) on stateful resources"
+        required: false
+        type: boolean
+        default: false
+      extra_tf_var_name:
+        description: "Optional TF_VAR_<name> target for extra_secret input"
+        required: false
+        type: string
+        default: ""
+      config_json:
+        description: "Optional JSON overrides: environment_plan, environment_apply, tofu_version, tflint_version, conftest_version, trivy_severity, policy_dir, caller_workflow, lock_action, lock_id"
+        required: false
+        type: string
+        default: "{}"
     secrets:
       cloudflare_api_token_plan:
         description: "Read-only Cloudflare API token for plan/drift"
@@ -127,20 +77,20 @@ jobs:
       - name: Setup OpenTofu
         uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
         with:
-          tofu_version: ${{ inputs.tofu_version }}
+          tofu_version: ${{ fromJSON(inputs.config_json || '{}').tofu_version || '1.12.0' }}
           tofu_wrapper: false
 
       - name: Cache OpenTofu provider plugins
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: /tmp/tofu-plugin-cache
-          key: ${{ runner.os }}-tofu-${{ inputs.tofu_version }}-${{ hashFiles(format('{0}/.terraform.lock.hcl', inputs.stack_dir)) }}
+          key: ${{ runner.os }}-tofu-${{ fromJSON(inputs.config_json || '{}').tofu_version || '1.12.0' }}-${{ hashFiles(format('{0}/.terraform.lock.hcl', inputs.stack_dir)) }}
           restore-keys: |
-            ${{ runner.os }}-tofu-${{ inputs.tofu_version }}-
+            ${{ runner.os }}-tofu-${{ fromJSON(inputs.config_json || '{}').tofu_version || '1.12.0' }}-
 
       - name: Install TFLint
         env:
-          TFLINT_VERSION: ${{ inputs.tflint_version }}
+          TFLINT_VERSION: ${{ fromJSON(inputs.config_json || '{}').tflint_version || '0.66.0' }}
         run: |
           set -euo pipefail
           tmp="$(mktemp -d)"
@@ -173,7 +123,7 @@ jobs:
         with:
           scan-type: config
           scan-ref: ${{ inputs.stack_dir }}
-          severity: ${{ inputs.trivy_severity }}
+          severity: ${{ fromJSON(inputs.config_json || '{}').trivy_severity || 'HIGH,CRITICAL' }}
           exit-code: "1"
           cache-dir: /tmp/trivy-cache
 
@@ -183,7 +133,7 @@ jobs:
     needs: [static-gates]
     runs-on: ubuntu-latest
     environment:
-      name: ${{ inputs.environment_plan }}
+      name: ${{ fromJSON(inputs.config_json || '{}').environment_plan || 'plan' }}
     permissions:
       contents: read
       id-token: write
@@ -193,30 +143,30 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Configure AWS credentials (RO OIDC)
-        if: inputs.aws_role_arn_plan != ''
+        if: inputs.aws_role_arn != ''
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
-          role-to-assume: ${{ inputs.aws_role_arn_plan }}
+          role-to-assume: ${{ inputs.aws_role_arn }}
           aws-region: ${{ inputs.aws_region }}
           audience: sts.amazonaws.com
 
       - name: Setup OpenTofu
         uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
         with:
-          tofu_version: ${{ inputs.tofu_version }}
+          tofu_version: ${{ fromJSON(inputs.config_json || '{}').tofu_version || '1.12.0' }}
           tofu_wrapper: false
 
       - name: Cache OpenTofu provider plugins
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: /tmp/tofu-plugin-cache
-          key: ${{ runner.os }}-tofu-${{ inputs.tofu_version }}-${{ hashFiles(format('{0}/.terraform.lock.hcl', inputs.stack_dir)) }}
+          key: ${{ runner.os }}-tofu-${{ fromJSON(inputs.config_json || '{}').tofu_version || '1.12.0' }}-${{ hashFiles(format('{0}/.terraform.lock.hcl', inputs.stack_dir)) }}
           restore-keys: |
-            ${{ runner.os }}-tofu-${{ inputs.tofu_version }}-
+            ${{ runner.os }}-tofu-${{ fromJSON(inputs.config_json || '{}').tofu_version || '1.12.0' }}-
 
       - name: Install Conftest
         env:
-          CONFTEST_VERSION: ${{ inputs.conftest_version }}
+          CONFTEST_VERSION: ${{ fromJSON(inputs.config_json || '{}').conftest_version || '0.71.1' }}
         run: |
           set -euo pipefail
           tmp="$(mktemp -d)"
@@ -239,7 +189,7 @@ jobs:
           TF_VAR_cloudflare_account_id: ${{ inputs.cloudflare_account_id }}
           EXTRA_TF_VAR_NAME: ${{ inputs.extra_tf_var_name }}
           EXTRA_SECRET: ${{ secrets.extra_secret }}
-          POLICY_DIR: ${{ inputs.policy_dir }}
+          POLICY_DIR: ${{ fromJSON(inputs.config_json || '{}').policy_dir || '' }}
           ALLOW_DESTRUCTIVE: ${{ inputs.allow_destructive }}
           PR_NUMBER: ${{ inputs.pr_number }}
           STACK_DIR: ${{ inputs.stack_dir }}
@@ -396,7 +346,7 @@ jobs:
     if: inputs.mode == 'apply'
     runs-on: ubuntu-latest
     environment:
-      name: ${{ inputs.environment_apply }}
+      name: ${{ fromJSON(inputs.config_json || '{}').environment_apply || 'apply' }}
     concurrency:
       group: tofu-apply-${{ inputs.stack_dir }}
       cancel-in-progress: false
@@ -410,30 +360,30 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Configure AWS credentials (RW OIDC)
-        if: inputs.aws_role_arn_apply != ''
+        if: inputs.aws_role_arn != ''
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
-          role-to-assume: ${{ inputs.aws_role_arn_apply }}
+          role-to-assume: ${{ inputs.aws_role_arn }}
           aws-region: ${{ inputs.aws_region }}
           audience: sts.amazonaws.com
 
       - name: Setup OpenTofu
         uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
         with:
-          tofu_version: ${{ inputs.tofu_version }}
+          tofu_version: ${{ fromJSON(inputs.config_json || '{}').tofu_version || '1.12.0' }}
           tofu_wrapper: false
 
       - name: Cache OpenTofu provider plugins
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: /tmp/tofu-plugin-cache
-          key: ${{ runner.os }}-tofu-${{ inputs.tofu_version }}-${{ hashFiles(format('{0}/.terraform.lock.hcl', inputs.stack_dir)) }}
+          key: ${{ runner.os }}-tofu-${{ fromJSON(inputs.config_json || '{}').tofu_version || '1.12.0' }}-${{ hashFiles(format('{0}/.terraform.lock.hcl', inputs.stack_dir)) }}
           restore-keys: |
-            ${{ runner.os }}-tofu-${{ inputs.tofu_version }}-
+            ${{ runner.os }}-tofu-${{ fromJSON(inputs.config_json || '{}').tofu_version || '1.12.0' }}-
 
       - name: Install Conftest
         env:
-          CONFTEST_VERSION: ${{ inputs.conftest_version }}
+          CONFTEST_VERSION: ${{ fromJSON(inputs.config_json || '{}').conftest_version || '0.71.1' }}
         run: |
           set -euo pipefail
           tmp="$(mktemp -d)"
@@ -455,9 +405,9 @@ jobs:
           TF_VAR_cloudflare_account_id: ${{ inputs.cloudflare_account_id }}
           EXTRA_TF_VAR_NAME: ${{ inputs.extra_tf_var_name }}
           EXTRA_SECRET: ${{ secrets.extra_secret }}
-          POLICY_DIR: ${{ inputs.policy_dir }}
+          POLICY_DIR: ${{ fromJSON(inputs.config_json || '{}').policy_dir || '' }}
           ALLOW_DESTRUCTIVE: ${{ inputs.allow_destructive }}
-          CALLER_WORKFLOW: ${{ inputs.caller_workflow }}
+          CALLER_WORKFLOW: ${{ fromJSON(inputs.config_json || '{}').caller_workflow || 'infra.yml' }}
           STACK_DIR: ${{ inputs.stack_dir }}
         run: |
           set -euo pipefail
@@ -577,7 +527,7 @@ jobs:
     if: inputs.mode == 'drift'
     runs-on: ubuntu-latest
     environment:
-      name: ${{ inputs.environment_plan }}
+      name: ${{ fromJSON(inputs.config_json || '{}').environment_plan || 'plan' }}
     permissions:
       contents: read
       id-token: write
@@ -587,26 +537,26 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Configure AWS credentials (RO OIDC)
-        if: inputs.aws_role_arn_plan != ''
+        if: inputs.aws_role_arn != ''
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
-          role-to-assume: ${{ inputs.aws_role_arn_plan }}
+          role-to-assume: ${{ inputs.aws_role_arn }}
           aws-region: ${{ inputs.aws_region }}
           audience: sts.amazonaws.com
 
       - name: Setup OpenTofu
         uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
         with:
-          tofu_version: ${{ inputs.tofu_version }}
+          tofu_version: ${{ fromJSON(inputs.config_json || '{}').tofu_version || '1.12.0' }}
           tofu_wrapper: false
 
       - name: Cache OpenTofu provider plugins
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: /tmp/tofu-plugin-cache
-          key: ${{ runner.os }}-tofu-${{ inputs.tofu_version }}-${{ hashFiles(format('{0}/.terraform.lock.hcl', inputs.stack_dir)) }}
+          key: ${{ runner.os }}-tofu-${{ fromJSON(inputs.config_json || '{}').tofu_version || '1.12.0' }}-${{ hashFiles(format('{0}/.terraform.lock.hcl', inputs.stack_dir)) }}
           restore-keys: |
-            ${{ runner.os }}-tofu-${{ inputs.tofu_version }}-
+            ${{ runner.os }}-tofu-${{ fromJSON(inputs.config_json || '{}').tofu_version || '1.12.0' }}-
 
       - name: Non-mutating refresh-only drift detection
         working-directory: ${{ inputs.stack_dir }}
@@ -674,11 +624,11 @@ jobs:
           curl -fsS -H 'Content-Type: application/json' -X POST -d "$payload" "$DISCORD_WEBHOOK_URL"
 
   lock-ops:
-    name: "Lock ops (${{ inputs.stack_dir }} / ${{ inputs.lock_action }})"
+    name: "Lock ops (${{ inputs.stack_dir }} / ${{ fromJSON(inputs.config_json || '{}').lock_action || 'inspect' }})"
     if: inputs.mode == 'lock-ops'
     runs-on: ubuntu-latest
     environment:
-      name: ${{ inputs.environment_apply }}
+      name: ${{ fromJSON(inputs.config_json || '{}').environment_apply || 'apply' }}
     permissions:
       contents: read
       id-token: write
@@ -687,24 +637,24 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Configure AWS credentials (RW OIDC)
-        if: inputs.aws_role_arn_apply != ''
+        if: inputs.aws_role_arn != ''
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
-          role-to-assume: ${{ inputs.aws_role_arn_apply }}
+          role-to-assume: ${{ inputs.aws_role_arn }}
           aws-region: ${{ inputs.aws_region }}
           audience: sts.amazonaws.com
 
       - name: Setup OpenTofu
         uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
         with:
-          tofu_version: ${{ inputs.tofu_version }}
+          tofu_version: ${{ fromJSON(inputs.config_json || '{}').tofu_version || '1.12.0' }}
           tofu_wrapper: false
 
       - name: Inspect or force-unlock state
         working-directory: ${{ inputs.stack_dir }}
         env:
-          LOCK_ACTION: ${{ inputs.lock_action }}
-          LOCK_ID: ${{ inputs.lock_id }}
+          LOCK_ACTION: ${{ fromJSON(inputs.config_json || '{}').lock_action || 'inspect' }}
+          LOCK_ID: ${{ fromJSON(inputs.config_json || '{}').lock_id || '' }}
         run: |
           set -euo pipefail
           tofu init -lockfile=readonly -input=false
