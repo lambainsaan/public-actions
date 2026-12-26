@@ -81,21 +81,27 @@ on:
         required: false
         type: string
         default: ""
-    secrets:
       aws_role_arn_plan:
         description: "AWS IAM role ARN for read-only plan and lockfile access"
         required: false
+        type: string
+        default: ""
       aws_role_arn_apply:
         description: "AWS IAM role ARN for read-write apply"
         required: false
+        type: string
+        default: ""
+      cloudflare_account_id:
+        description: "Cloudflare account ID passed as TF_VAR_cloudflare_account_id"
+        required: false
+        type: string
+        default: ""
+    secrets:
       cloudflare_api_token_plan:
         description: "Read-only Cloudflare API token for plan/drift"
         required: false
       cloudflare_api_token_apply:
         description: "Read-write Cloudflare API token for apply"
-        required: false
-      cloudflare_account_id:
-        description: "Cloudflare account ID passed as TF_VAR_cloudflare_account_id"
         required: false
       extra_secret:
         description: "Optional sensitive value injected as TF_VAR_<extra_tf_var_name>"
@@ -187,10 +193,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Configure AWS credentials (RO OIDC)
-        if: secrets.aws_role_arn_plan != ''
+        if: inputs.aws_role_arn_plan != ''
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
-          role-to-assume: ${{ secrets.aws_role_arn_plan }}
+          role-to-assume: ${{ inputs.aws_role_arn_plan }}
           aws-region: ${{ inputs.aws_region }}
           audience: sts.amazonaws.com
 
@@ -224,12 +230,13 @@ jobs:
           install -m 0755 "$tmp/conftest" /usr/local/bin/conftest
 
       - name: Run locked plan, policy gate, and sticky PR comment
+        id: plan
         working-directory: ${{ inputs.stack_dir }}
         env:
           GH_TOKEN: ${{ github.token }}
           TF_PLUGIN_CACHE_DIR: /tmp/tofu-plugin-cache
           CLOUDFLARE_API_TOKEN: ${{ secrets.cloudflare_api_token_plan }}
-          TF_VAR_cloudflare_account_id: ${{ secrets.cloudflare_account_id }}
+          TF_VAR_cloudflare_account_id: ${{ inputs.cloudflare_account_id }}
           EXTRA_TF_VAR_NAME: ${{ inputs.extra_tf_var_name }}
           EXTRA_SECRET: ${{ secrets.extra_secret }}
           POLICY_DIR: ${{ inputs.policy_dir }}
@@ -336,6 +343,8 @@ jobs:
 
           plan_sha="$(sha256sum /tmp/tfplan.bin | awk '{print $1}')"
           tree_sha="$(git rev-parse 'HEAD^{tree}')"
+          slug="$(echo "$STACK_DIR" | tr '/.' '--')"
+          echo "slug=${slug}" >> "$GITHUB_OUTPUT"
           cp /tmp/tfplan.bin /tmp/plan-out/tfplan.bin
           jq -n \
             --arg stack "$STACK_DIR" \
@@ -375,7 +384,7 @@ jobs:
       - name: Upload encrypted plan artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v4
         with:
-          name: tfplan-${{ strategy.job-index }}-${{ github.job }}-${{ github.run_id }}
+          name: tfplan-${{ steps.plan.outputs.slug }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             /tmp/plan-out/tfplan.bin
             /tmp/plan-out/plan.meta.json
@@ -401,10 +410,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Configure AWS credentials (RW OIDC)
-        if: secrets.aws_role_arn_apply != ''
+        if: inputs.aws_role_arn_apply != ''
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
-          role-to-assume: ${{ secrets.aws_role_arn_apply }}
+          role-to-assume: ${{ inputs.aws_role_arn_apply }}
           aws-region: ${{ inputs.aws_region }}
           audience: sts.amazonaws.com
 
@@ -443,7 +452,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TF_PLUGIN_CACHE_DIR: /tmp/tofu-plugin-cache
           CLOUDFLARE_API_TOKEN: ${{ secrets.cloudflare_api_token_apply }}
-          TF_VAR_cloudflare_account_id: ${{ secrets.cloudflare_account_id }}
+          TF_VAR_cloudflare_account_id: ${{ inputs.cloudflare_account_id }}
           EXTRA_TF_VAR_NAME: ${{ inputs.extra_tf_var_name }}
           EXTRA_SECRET: ${{ secrets.extra_secret }}
           POLICY_DIR: ${{ inputs.policy_dir }}
@@ -548,12 +557,15 @@ jobs:
           tofu apply -lock=true -input=false /tmp/tfplan.bin
 
       - name: Notify Discord on failure
-        if: failure() && secrets.discord_webhook_url != ''
+        if: failure()
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.discord_webhook_url }}
           STACK_DIR: ${{ inputs.stack_dir }}
         run: |
           set -euo pipefail
+          if [ -z "${DISCORD_WEBHOOK_URL:-}" ]; then
+            exit 0
+          fi
           payload="$(jq -n \
             --arg title "OpenTofu apply failed: ${STACK_DIR}" \
             --arg url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
@@ -575,10 +587,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Configure AWS credentials (RO OIDC)
-        if: secrets.aws_role_arn_plan != ''
+        if: inputs.aws_role_arn_plan != ''
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
-          role-to-assume: ${{ secrets.aws_role_arn_plan }}
+          role-to-assume: ${{ inputs.aws_role_arn_plan }}
           aws-region: ${{ inputs.aws_region }}
           audience: sts.amazonaws.com
 
@@ -602,7 +614,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TF_PLUGIN_CACHE_DIR: /tmp/tofu-plugin-cache
           CLOUDFLARE_API_TOKEN: ${{ secrets.cloudflare_api_token_plan }}
-          TF_VAR_cloudflare_account_id: ${{ secrets.cloudflare_account_id }}
+          TF_VAR_cloudflare_account_id: ${{ inputs.cloudflare_account_id }}
           EXTRA_TF_VAR_NAME: ${{ inputs.extra_tf_var_name }}
           EXTRA_SECRET: ${{ secrets.extra_secret }}
           STACK_DIR: ${{ inputs.stack_dir }}
@@ -646,12 +658,15 @@ jobs:
           echo "::warning::Drift detected in ${STACK_DIR}."
 
       - name: Notify Discord on failure
-        if: failure() && secrets.discord_webhook_url != ''
+        if: failure()
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.discord_webhook_url }}
           STACK_DIR: ${{ inputs.stack_dir }}
         run: |
           set -euo pipefail
+          if [ -z "${DISCORD_WEBHOOK_URL:-}" ]; then
+            exit 0
+          fi
           payload="$(jq -n \
             --arg title "OpenTofu drift check failed: ${STACK_DIR}" \
             --arg url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
@@ -672,10 +687,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Configure AWS credentials (RW OIDC)
-        if: secrets.aws_role_arn_apply != ''
+        if: inputs.aws_role_arn_apply != ''
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
-          role-to-assume: ${{ secrets.aws_role_arn_apply }}
+          role-to-assume: ${{ inputs.aws_role_arn_apply }}
           aws-region: ${{ inputs.aws_region }}
           audience: sts.amazonaws.com
 
