@@ -42,7 +42,7 @@ on:
         type: string
         default: ""
       config_json:
-        description: "Optional JSON overrides: environment_plan, environment_apply, tofu_version, tflint_version, conftest_version, trivy_severity, policy_dir, caller_workflow, lock_action, lock_id"
+        description: "Optional JSON overrides: tofu_version, tflint_version, conftest_version, trivy_severity, policy_dir, caller_workflow, lock_action, lock_id"
         required: false
         type: string
         default: "{}"
@@ -133,7 +133,7 @@ jobs:
     needs: [static-gates]
     runs-on: ubuntu-latest
     environment:
-      name: ${{ fromJSON(inputs.config_json || '{}').environment_plan || 'plan' }}
+      name: plan
     permissions:
       contents: read
       id-token: write
@@ -346,7 +346,7 @@ jobs:
     if: inputs.mode == 'apply'
     runs-on: ubuntu-latest
     environment:
-      name: ${{ fromJSON(inputs.config_json || '{}').environment_apply || 'apply' }}
+      name: apply
     concurrency:
       group: tofu-apply-${{ inputs.stack_dir }}
       cancel-in-progress: false
@@ -527,7 +527,7 @@ jobs:
     if: inputs.mode == 'drift'
     runs-on: ubuntu-latest
     environment:
-      name: ${{ fromJSON(inputs.config_json || '{}').environment_plan || 'plan' }}
+      name: plan
     permissions:
       contents: read
       id-token: write
@@ -624,11 +624,11 @@ jobs:
           curl -fsS -H 'Content-Type: application/json' -X POST -d "$payload" "$DISCORD_WEBHOOK_URL"
 
   lock-ops:
-    name: "Lock ops (${{ inputs.stack_dir }} / ${{ fromJSON(inputs.config_json || '{}').lock_action || 'inspect' }})"
+    name: "Lock ops (${{ inputs.stack_dir }})"
     if: inputs.mode == 'lock-ops'
     runs-on: ubuntu-latest
     environment:
-      name: ${{ fromJSON(inputs.config_json || '{}').environment_apply || 'apply' }}
+      name: apply
     permissions:
       contents: read
       id-token: write
