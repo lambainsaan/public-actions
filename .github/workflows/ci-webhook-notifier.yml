@@ -1,0 +1,92 @@
+name: CI Webhook Notifier
+
+on:
+  workflow_call:
+    inputs:
+      result:
+        required: true
+        type: string
+        description: "Caller job result: success, failure, cancelled, or skipped"
+      webhook_url:
+        required: false
+        type: string
+        description: "Full webhook URL. Use this or the WEBHOOK_URL secret."
+      notify_on:
+        required: false
+        type: string
+        default: failure,cancelled
+        description: "Comma-separated job results that trigger a notification"
+    secrets:
+      WEBHOOK_URL:
+        required: false
+        description: "Full webhook URL when not passed via the webhook_url input"
+      WEBHOOK_API_KEY:
+        required: false
+        description: "Optional API key sent as the x-api-key header"
+
+jobs:
+  send-notification:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send webhook notification
+        env:
+          WEBHOOK_URL_INPUT: ${{ inputs.webhook_url }}
+          WEBHOOK_URL_SECRET: ${{ secrets.WEBHOOK_URL }}
+          WEBHOOK_API_KEY: ${{ secrets.WEBHOOK_API_KEY }}
+          JOB_RESULT: ${{ inputs.result }}
+          NOTIFY_ON: ${{ inputs.notify_on }}
+        run: |
+          set -euo pipefail
+
+          webhook_url="${WEBHOOK_URL_INPUT:-${WEBHOOK_URL_SECRET:-}}"
+          if [ -z "${webhook_url}" ]; then
+            echo "Webhook URL is not configured; skipping notification." >&2
+            exit 0
+          fi
+
+          should_notify=false
+          IFS=',' read -ra conclusions <<< "${NOTIFY_ON}"
+          for conclusion in "${conclusions[@]}"; do
+            conclusion="$(echo "${conclusion}" | xargs)"
+            if [ "${conclusion}" = "${JOB_RESULT}" ]; then
+              should_notify=true
+              break
+            fi
+          done
+
+          if [ "${should_notify}" = "false" ]; then
+            echo "Job result '${JOB_RESULT}' is not in notify_on (${NOTIFY_ON}); skipping."
+            exit 0
+          fi
+
+          payload="$(jq -n \
+            --arg repository "${{ github.repository }}" \
+            --arg workflow "${{ github.workflow }}" \
+            --arg run_id "${{ github.run_id }}" \
+            --arg run_url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            --arg sha "${{ github.sha }}" \
+            --arg branch "${{ github.ref_name }}" \
+            --arg actor "${{ github.actor }}" \
+            --arg conclusion "${JOB_RESULT}" \
+            '{
+              repository: $repository,
+              workflow: $workflow,
+              run_id: $run_id,
+              run_url: $run_url,
+              sha: $sha,
+              branch: $branch,
+              actor: $actor,
+              conclusion: $conclusion
+            }')"
+
+          curl_args=(
+            -fsS
+            -X POST
+            -H "Content-Type: application/json"
+          )
+
+          if [ -n "${WEBHOOK_API_KEY:-}" ]; then
+            curl_args+=(-H "x-api-key: ${WEBHOOK_API_KEY}")
+          fi
+
+          curl "${curl_args[@]}" -d "${payload}" "${webhook_url}"

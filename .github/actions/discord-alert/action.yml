@@ -1,0 +1,77 @@
+name: Discord Alert
+description: Posts a workflow status embed to a caller-supplied Discord webhook URL.
+inputs:
+  status:
+    description: Final job status (success, failure, cancelled, or other).
+    required: true
+  webhook-url:
+    description: Discord incoming webhook URL supplied by the caller.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Send Discord notification
+      shell: bash
+      env:
+        DISCORD_WEBHOOK_URL: ${{ inputs.webhook-url }}
+        JOB_STATUS: ${{ inputs.status }}
+      run: |
+        set -euo pipefail
+
+        if [ -z "${DISCORD_WEBHOOK_URL:-}" ]; then
+          echo "::error::webhook-url input is required."
+          exit 1
+        fi
+
+        case "${JOB_STATUS}" in
+          success)
+            color=65280
+            title="Workflow succeeded: ${GITHUB_WORKFLOW}"
+            ;;
+          failure)
+            color=16711680
+            title="Workflow failed: ${GITHUB_WORKFLOW}"
+            ;;
+          cancelled)
+            color=16776960
+            title="Workflow cancelled: ${GITHUB_WORKFLOW}"
+            ;;
+          *)
+            color=8421504
+            title="Workflow finished (${JOB_STATUS}): ${GITHUB_WORKFLOW}"
+            ;;
+        esac
+
+        payload="$(
+          jq -n \
+            --arg title "${title}" \
+            --arg repo "${GITHUB_REPOSITORY}" \
+            --arg workflow "${GITHUB_WORKFLOW}" \
+            --arg ref "${GITHUB_REF_NAME}" \
+            --arg status "${JOB_STATUS}" \
+            --arg sha "${GITHUB_SHA}" \
+            --arg run_url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --argjson color "${color}" \
+            '{
+              embeds: [
+                {
+                  title: $title,
+                  url: $run_url,
+                  color: $color,
+                  fields: [
+                    {name: "Repository", value: $repo, inline: true},
+                    {name: "Ref", value: $ref, inline: true},
+                    {name: "Status", value: $status, inline: true},
+                    {name: "Commit", value: $sha, inline: false}
+                  ],
+                  footer: {text: $workflow}
+                }
+              ]
+            }'
+        )"
+
+        curl --fail --silent --show-error \
+          -H 'Content-Type: application/json' \
+          -X POST \
+          -d "${payload}" \
+          "${DISCORD_WEBHOOK_URL}"

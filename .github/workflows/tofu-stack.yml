@@ -1,0 +1,708 @@
+name: Reusable OpenTofu Stack Workflow
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: "Execution mode: pr-check, apply, drift, or lock-ops"
+        required: true
+        type: string
+      stack_dir:
+        description: "Relative path to the OpenTofu root stack directory"
+        required: true
+        type: string
+      environment_plan:
+        description: "GitHub Environment name holding read-only plan credentials"
+        required: false
+        type: string
+        default: "plan"
+      environment_apply:
+        description: "GitHub Environment name holding read-write apply credentials"
+        required: false
+        type: string
+        default: "apply"
+      aws_region:
+        description: "AWS region for OIDC STS and S3/KMS state backend"
+        required: false
+        type: string
+        default: "us-east-1"
+      tofu_version:
+        description: "OpenTofu version to install"
+        required: false
+        type: string
+        default: "1.12.0"
+      tflint_version:
+        description: "TFLint version to install"
+        required: false
+        type: string
+        default: "0.66.0"
+      trivy_severity:
+        description: "Trivy config scan severity gate"
+        required: false
+        type: string
+        default: "HIGH,CRITICAL"
+      conftest_version:
+        description: "Conftest version to install"
+        required: false
+        type: string
+        default: "0.71.1"
+      policy_dir:
+        description: "Optional path to Rego policies (falls back to built-in destructive-change guard)"
+        required: false
+        type: string
+        default: ""
+      allow_destructive:
+        description: "Explicitly permit destructive changes (delete/replace) on stateful resources"
+        required: false
+        type: boolean
+        default: false
+      lock_action:
+        description: "Lock action for lock-ops mode: inspect or force-unlock"
+        required: false
+        type: string
+        default: "inspect"
+      lock_id:
+        description: "Lock ID required when lock_action is force-unlock"
+        required: false
+        type: string
+        default: ""
+      pr_number:
+        description: "Pull request number for sticky PR summary comments"
+        required: false
+        type: string
+        default: ""
+      caller_workflow:
+        description: "Caller workflow filename used to look up saved plan artifacts on apply"
+        required: false
+        type: string
+        default: "infra.yml"
+      extra_tf_var_name:
+        description: "Optional TF_VAR_<name> target for extra_secret input"
+        required: false
+        type: string
+        default: ""
+    secrets:
+      aws_role_arn_plan:
+        description: "AWS IAM role ARN for read-only plan and lockfile access"
+        required: false
+      aws_role_arn_apply:
+        description: "AWS IAM role ARN for read-write apply"
+        required: false
+      cloudflare_api_token_plan:
+        description: "Read-only Cloudflare API token for plan/drift"
+        required: false
+      cloudflare_api_token_apply:
+        description: "Read-write Cloudflare API token for apply"
+        required: false
+      cloudflare_account_id:
+        description: "Cloudflare account ID passed as TF_VAR_cloudflare_account_id"
+        required: false
+      extra_secret:
+        description: "Optional sensitive value injected as TF_VAR_<extra_tf_var_name>"
+        required: false
+      discord_webhook_url:
+        description: "Optional Discord webhook URL for failure/drift alerts"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  static-gates:
+    name: "Static gates (${{ inputs.stack_dir }})"
+    if: inputs.mode == 'pr-check'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup OpenTofu
+        uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: ${{ inputs.tofu_version }}
+          tofu_wrapper: false
+
+      - name: Cache OpenTofu provider plugins
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /tmp/tofu-plugin-cache
+          key: ${{ runner.os }}-tofu-${{ inputs.tofu_version }}-${{ hashFiles(format('{0}/.terraform.lock.hcl', inputs.stack_dir)) }}
+          restore-keys: |
+            ${{ runner.os }}-tofu-${{ inputs.tofu_version }}-
+
+      - name: Install TFLint
+        env:
+          TFLINT_VERSION: ${{ inputs.tflint_version }}
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "https://github.com/terraform-linters/tflint/releases/download/v${TFLINT_VERSION}/tflint_linux_amd64.zip" -o "$tmp/tflint.zip"
+          curl -fsSL "https://github.com/terraform-linters/tflint/releases/download/v${TFLINT_VERSION}/checksums.txt" -o "$tmp/checksums.txt"
+          expected="$(grep 'tflint_linux_amd64.zip$' "$tmp/checksums.txt" | awk '{print $1}')"
+          actual="$(sha256sum "$tmp/tflint.zip" | awk '{print $1}')"
+          test "$expected" = "$actual"
+          python3 -c "import zipfile; zipfile.ZipFile('$tmp/tflint.zip').extract('tflint', '$tmp')"
+          install -m 0755 "$tmp/tflint" /usr/local/bin/tflint
+
+      - name: Format, validate, lint, and unit test
+        working-directory: ${{ inputs.stack_dir }}
+        env:
+          TF_PLUGIN_CACHE_DIR: /tmp/tofu-plugin-cache
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/tofu-plugin-cache
+          tofu fmt -check -recursive
+          tofu init -backend=false -input=false
+          tofu validate
+          tflint --recursive
+          if ls tests/*.tftest.hcl >/dev/null 2>&1 || ls *.tftest.hcl >/dev/null 2>&1; then
+            tofu test
+          fi
+
+      - name: Trivy IaC config scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: config
+          scan-ref: ${{ inputs.stack_dir }}
+          severity: ${{ inputs.trivy_severity }}
+          exit-code: "1"
+          cache-dir: /tmp/trivy-cache
+
+  plan:
+    name: "Plan (${{ inputs.stack_dir }})"
+    if: inputs.mode == 'pr-check'
+    needs: [static-gates]
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ inputs.environment_plan }}
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Configure AWS credentials (RO OIDC)
+        if: secrets.aws_role_arn_plan != ''
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.aws_role_arn_plan }}
+          aws-region: ${{ inputs.aws_region }}
+          audience: sts.amazonaws.com
+
+      - name: Setup OpenTofu
+        uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: ${{ inputs.tofu_version }}
+          tofu_wrapper: false
+
+      - name: Cache OpenTofu provider plugins
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /tmp/tofu-plugin-cache
+          key: ${{ runner.os }}-tofu-${{ inputs.tofu_version }}-${{ hashFiles(format('{0}/.terraform.lock.hcl', inputs.stack_dir)) }}
+          restore-keys: |
+            ${{ runner.os }}-tofu-${{ inputs.tofu_version }}-
+
+      - name: Install Conftest
+        env:
+          CONFTEST_VERSION: ${{ inputs.conftest_version }}
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "https://github.com/open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz" -o "$tmp/conftest.tar.gz"
+          curl -fsSL "https://github.com/open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/checksums.txt" -o "$tmp/checksums.txt"
+          expected="$(grep 'Linux_x86_64.tar.gz$' "$tmp/checksums.txt" | awk '{print $1}')"
+          actual="$(sha256sum "$tmp/conftest.tar.gz" | awk '{print $1}')"
+          test "$expected" = "$actual"
+          tar -xzf "$tmp/conftest.tar.gz" -C "$tmp" conftest
+          install -m 0755 "$tmp/conftest" /usr/local/bin/conftest
+
+      - name: Run locked plan, policy gate, and sticky PR comment
+        working-directory: ${{ inputs.stack_dir }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TF_PLUGIN_CACHE_DIR: /tmp/tofu-plugin-cache
+          CLOUDFLARE_API_TOKEN: ${{ secrets.cloudflare_api_token_plan }}
+          TF_VAR_cloudflare_account_id: ${{ secrets.cloudflare_account_id }}
+          EXTRA_TF_VAR_NAME: ${{ inputs.extra_tf_var_name }}
+          EXTRA_SECRET: ${{ secrets.extra_secret }}
+          POLICY_DIR: ${{ inputs.policy_dir }}
+          ALLOW_DESTRUCTIVE: ${{ inputs.allow_destructive }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          STACK_DIR: ${{ inputs.stack_dir }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/tofu-plugin-cache /tmp/default-policy /tmp/plan-out
+          trap 'rm -f /tmp/tfplan.json /tmp/allow.json /tmp/pr-comment.md' EXIT
+
+          if [ -n "${EXTRA_TF_VAR_NAME:-}" ] && [ -n "${EXTRA_SECRET:-}" ]; then
+            if [[ ! "${EXTRA_TF_VAR_NAME}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+              echo "::error::Invalid extra_tf_var_name: ${EXTRA_TF_VAR_NAME}"
+              exit 1
+            fi
+            export "TF_VAR_${EXTRA_TF_VAR_NAME}=${EXTRA_SECRET}"
+          fi
+
+          tofu init -lockfile=readonly -input=false
+          serial="$(tofu state pull | jq -r '.serial // 0')"
+
+          set +e
+          tofu plan -lock=true -detailed-exitcode -input=false -no-color -out=/tmp/tfplan.bin
+          plan_exit=$?
+          set -e
+          if [ "$plan_exit" -eq 1 ]; then
+            echo "::error::OpenTofu plan failed."
+            exit 1
+          fi
+
+          tofu show -json /tmp/tfplan.bin > /tmp/tfplan.json
+
+          policy_path="${POLICY_DIR}"
+          if [ -z "$policy_path" ]; then
+            policy_path="/tmp/default-policy"
+            cat > "$policy_path/destructive_guard.rego" <<'REGO'
+          package main
+
+          stateful_types := {
+            "oci_mysql_mysql_db_system",
+            "oci_vault_secret",
+            "oci_kms_vault",
+            "oci_kms_key",
+            "oci_core_instance",
+            "oci_core_boot_volume",
+            "oci_objectstorage_bucket",
+            "azurerm_postgresql_flexible_server",
+            "azurerm_postgresql_flexible_server_database",
+            "aws_s3_bucket",
+            "aws_kms_key",
+            "cloudflare_zone",
+            "cloudflare_r2_bucket",
+            "cloudflare_d1_database",
+            "cloudflare_workers_kv_namespace",
+            "cloudflare_hyperdrive_config",
+            "github_repository",
+          }
+
+          allow_override if { data.allow_destructive == true }
+
+          deny contains msg if {
+            not allow_override
+            some rc in input.resource_changes
+            rc.type in stateful_types
+            "delete" in rc.change.actions
+            msg := sprintf("Destructive change (%v) blocked on %s. Add allow-destructive-change PR label or set allow_destructive=true.", [rc.change.actions, rc.address])
+          }
+          REGO
+          else
+            policy_path="${GITHUB_WORKSPACE}/${policy_path}"
+          fi
+
+          allow="${ALLOW_DESTRUCTIVE}"
+          if [ -n "${PR_NUMBER}" ]; then
+            if gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels" --jq '.[].name' | grep -qx 'allow-destructive-change'; then
+              allow=true
+            fi
+          fi
+          if [ "$allow" = "true" ]; then
+            echo '{"allow_destructive": true}' > /tmp/allow.json
+            conftest test /tmp/tfplan.json -p "$policy_path" --data /tmp/allow.json
+          else
+            conftest test /tmp/tfplan.json -p "$policy_path"
+          fi
+
+          summary="$(jq -r '
+            def changes: (.resource_changes // []);
+            def is_import: (.change.importing != null);
+            def is_create: (.change.actions == ["create"]);
+            def is_update: (.change.actions == ["update"]);
+            def is_replace: ((.change.actions == ["delete","create"]) or (.change.actions == ["create","delete"]));
+            def is_delete: (.change.actions == ["delete"]);
+            "\(changes | map(select(is_import)) | length) import, +\(changes | map(select(is_create)) | length) ~\(changes | map(select(is_update)) | length) +/-\(changes | map(select(is_replace)) | length) -\(changes | map(select(is_delete)) | length)"
+          ' /tmp/tfplan.json)"
+
+          changed="$(jq -r '
+            (.resource_changes // [])
+            | any(.change.importing != null or (.change.actions != ["no-op"] and .change.actions != ["read"]))
+          ' /tmp/tfplan.json)"
+
+          tofu show -no-color /tmp/tfplan.bin > /tmp/plan-out/plan.diff.txt
+          rm -f /tmp/tfplan.json /tmp/allow.json
+
+          plan_sha="$(sha256sum /tmp/tfplan.bin | awk '{print $1}')"
+          tree_sha="$(git rev-parse 'HEAD^{tree}')"
+          cp /tmp/tfplan.bin /tmp/plan-out/tfplan.bin
+          jq -n \
+            --arg stack "$STACK_DIR" \
+            --arg tree_sha "$tree_sha" \
+            --arg commit_sha "${GITHUB_SHA}" \
+            --arg plan_sha256 "$plan_sha" \
+            --argjson state_serial "$serial" \
+            --argjson changed "$changed" \
+            '{stack:$stack, tree_sha:$tree_sha, commit_sha:$commit_sha, state_serial:$state_serial, plan_sha256:$plan_sha256, changed:$changed}' \
+            > /tmp/plan-out/plan.meta.json
+
+          if [ -n "${PR_NUMBER}" ]; then
+            slug="$(echo "$STACK_DIR" | tr '/.' '--')"
+            marker="<!-- opentofu-plan:${slug} -->"
+            diff_excerpt="$(awk 'found || /OpenTofu will perform|Plan:|No changes\./ {found=1; print}' /tmp/plan-out/plan.diff.txt | head -c 12000)"
+            {
+              echo "$marker"
+              echo "### OpenTofu Plan: \`${STACK_DIR}\` (\`${GITHUB_SHA:0:7}\`)"
+              echo "**Summary:** ${summary} · [Workflow run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
+              echo ""
+              echo '<details><summary>Redacted plan diff</summary>'
+              echo ""
+              echo '```text'
+              echo "${diff_excerpt}"
+              echo '```'
+              echo '</details>'
+            } > /tmp/pr-comment.md
+            comment_id="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments?per_page=100" \
+              --jq ".[] | select(.user.login==\"github-actions[bot]\" and (.body | contains(\"${marker}\"))) | .id" | head -n1 || true)"
+            if [ -n "$comment_id" ]; then
+              gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${comment_id}" -F body=@/tmp/pr-comment.md >/dev/null
+            else
+              gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" -F body=@/tmp/pr-comment.md >/dev/null
+            fi
+          fi
+
+      - name: Upload encrypted plan artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v4
+        with:
+          name: tfplan-${{ strategy.job-index }}-${{ github.job }}-${{ github.run_id }}
+          path: |
+            /tmp/plan-out/tfplan.bin
+            /tmp/plan-out/plan.meta.json
+          retention-days: 1
+          if-no-files-found: error
+
+  apply:
+    name: "Apply (${{ inputs.stack_dir }})"
+    if: inputs.mode == 'apply'
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ inputs.environment_apply }}
+    concurrency:
+      group: tofu-apply-${{ inputs.stack_dir }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+      actions: read
+      pull-requests: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Configure AWS credentials (RW OIDC)
+        if: secrets.aws_role_arn_apply != ''
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.aws_role_arn_apply }}
+          aws-region: ${{ inputs.aws_region }}
+          audience: sts.amazonaws.com
+
+      - name: Setup OpenTofu
+        uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: ${{ inputs.tofu_version }}
+          tofu_wrapper: false
+
+      - name: Cache OpenTofu provider plugins
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /tmp/tofu-plugin-cache
+          key: ${{ runner.os }}-tofu-${{ inputs.tofu_version }}-${{ hashFiles(format('{0}/.terraform.lock.hcl', inputs.stack_dir)) }}
+          restore-keys: |
+            ${{ runner.os }}-tofu-${{ inputs.tofu_version }}-
+
+      - name: Install Conftest
+        env:
+          CONFTEST_VERSION: ${{ inputs.conftest_version }}
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "https://github.com/open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz" -o "$tmp/conftest.tar.gz"
+          curl -fsSL "https://github.com/open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/checksums.txt" -o "$tmp/checksums.txt"
+          expected="$(grep 'Linux_x86_64.tar.gz$' "$tmp/checksums.txt" | awk '{print $1}')"
+          actual="$(sha256sum "$tmp/conftest.tar.gz" | awk '{print $1}')"
+          test "$expected" = "$actual"
+          tar -xzf "$tmp/conftest.tar.gz" -C "$tmp" conftest
+          install -m 0755 "$tmp/conftest" /usr/local/bin/conftest
+
+      - name: Apply saved plan or Conftest-gated re-plan
+        working-directory: ${{ inputs.stack_dir }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TF_PLUGIN_CACHE_DIR: /tmp/tofu-plugin-cache
+          CLOUDFLARE_API_TOKEN: ${{ secrets.cloudflare_api_token_apply }}
+          TF_VAR_cloudflare_account_id: ${{ secrets.cloudflare_account_id }}
+          EXTRA_TF_VAR_NAME: ${{ inputs.extra_tf_var_name }}
+          EXTRA_SECRET: ${{ secrets.extra_secret }}
+          POLICY_DIR: ${{ inputs.policy_dir }}
+          ALLOW_DESTRUCTIVE: ${{ inputs.allow_destructive }}
+          CALLER_WORKFLOW: ${{ inputs.caller_workflow }}
+          STACK_DIR: ${{ inputs.stack_dir }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/tofu-plugin-cache /tmp/saved /tmp/default-policy
+          trap 'rm -f /tmp/tfplan.json /tmp/allow.json' EXIT
+
+          if [ -n "${EXTRA_TF_VAR_NAME:-}" ] && [ -n "${EXTRA_SECRET:-}" ]; then
+            if [[ ! "${EXTRA_TF_VAR_NAME}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+              echo "::error::Invalid extra_tf_var_name: ${EXTRA_TF_VAR_NAME}"
+              exit 1
+            fi
+            export "TF_VAR_${EXTRA_TF_VAR_NAME}=${EXTRA_SECRET}"
+          fi
+
+          tofu init -lockfile=readonly -input=false
+          tree_now="$(git rev-parse 'HEAD^{tree}')"
+          serial_now="$(tofu state pull | jq -r '.serial // 0')"
+
+          matched=false
+          pr_json="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" || echo '[]')"
+          head_sha="$(jq -r '.[0].head.sha // empty' <<<"$pr_json")"
+          if [ -n "$head_sha" ]; then
+            run_id="$(gh run list --workflow "$CALLER_WORKFLOW" --commit "$head_sha" --json databaseId,conclusion --jq '[.[] | select(.conclusion=="success")][0].databaseId // empty')"
+            if [ -n "$run_id" ]; then
+              gh run download "$run_id" -p "tfplan-*" -D /tmp/saved || true
+              for meta in $(find /tmp/saved -name 'plan.meta.json'); do
+                if [ "$(jq -r '.stack' "$meta")" = "$STACK_DIR" ]; then
+                  pdir="$(dirname "$meta")"
+                  tree_saved="$(jq -r '.tree_sha' "$meta")"
+                  serial_saved="$(jq -r '.state_serial' "$meta")"
+                  sha_saved="$(jq -r '.plan_sha256' "$meta")"
+                  sha_now="$(sha256sum "${pdir}/tfplan.bin" | awk '{print $1}')"
+                  if [ "$tree_now" = "$tree_saved" ] && [ "$serial_now" = "$serial_saved" ] && [ "$sha_now" = "$sha_saved" ]; then
+                    cp "${pdir}/tfplan.bin" /tmp/tfplan.bin
+                    matched=true
+                    break
+                  fi
+                fi
+              done
+            fi
+          fi
+
+          if [ "$matched" = true ]; then
+            tofu apply -lock=true -input=false /tmp/tfplan.bin
+            exit 0
+          fi
+
+          policy_path="${POLICY_DIR}"
+          if [ -z "$policy_path" ]; then
+            policy_path="/tmp/default-policy"
+            cat > "$policy_path/destructive_guard.rego" <<'REGO'
+          package main
+
+          stateful_types := {
+            "oci_mysql_mysql_db_system",
+            "oci_vault_secret",
+            "oci_kms_vault",
+            "oci_kms_key",
+            "oci_core_instance",
+            "oci_core_boot_volume",
+            "oci_objectstorage_bucket",
+            "azurerm_postgresql_flexible_server",
+            "azurerm_postgresql_flexible_server_database",
+            "aws_s3_bucket",
+            "aws_kms_key",
+            "cloudflare_zone",
+            "cloudflare_r2_bucket",
+            "cloudflare_d1_database",
+            "cloudflare_workers_kv_namespace",
+            "cloudflare_hyperdrive_config",
+            "github_repository",
+          }
+
+          allow_override if { data.allow_destructive == true }
+
+          deny contains msg if {
+            not allow_override
+            some rc in input.resource_changes
+            rc.type in stateful_types
+            "delete" in rc.change.actions
+            msg := sprintf("Destructive change (%v) blocked on %s.", [rc.change.actions, rc.address])
+          }
+          REGO
+          else
+            policy_path="${GITHUB_WORKSPACE}/${policy_path}"
+          fi
+
+          tofu plan -lock=true -input=false -out=/tmp/tfplan.bin
+          tofu show -json /tmp/tfplan.bin > /tmp/tfplan.json
+          if [ "${ALLOW_DESTRUCTIVE}" = "true" ]; then
+            echo '{"allow_destructive": true}' > /tmp/allow.json
+            conftest test /tmp/tfplan.json -p "$policy_path" --data /tmp/allow.json
+          else
+            conftest test /tmp/tfplan.json -p "$policy_path"
+          fi
+          rm -f /tmp/tfplan.json /tmp/allow.json
+          tofu apply -lock=true -input=false /tmp/tfplan.bin
+
+      - name: Notify Discord on failure
+        if: failure() && secrets.discord_webhook_url != ''
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.discord_webhook_url }}
+          STACK_DIR: ${{ inputs.stack_dir }}
+        run: |
+          set -euo pipefail
+          payload="$(jq -n \
+            --arg title "OpenTofu apply failed: ${STACK_DIR}" \
+            --arg url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            '{embeds:[{title:$title,url:$url,color:16711680}]}')"
+          curl -fsS -H 'Content-Type: application/json' -X POST -d "$payload" "$DISCORD_WEBHOOK_URL"
+
+  drift:
+    name: "Drift (${{ inputs.stack_dir }})"
+    if: inputs.mode == 'drift'
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ inputs.environment_plan }}
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Configure AWS credentials (RO OIDC)
+        if: secrets.aws_role_arn_plan != ''
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.aws_role_arn_plan }}
+          aws-region: ${{ inputs.aws_region }}
+          audience: sts.amazonaws.com
+
+      - name: Setup OpenTofu
+        uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: ${{ inputs.tofu_version }}
+          tofu_wrapper: false
+
+      - name: Cache OpenTofu provider plugins
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /tmp/tofu-plugin-cache
+          key: ${{ runner.os }}-tofu-${{ inputs.tofu_version }}-${{ hashFiles(format('{0}/.terraform.lock.hcl', inputs.stack_dir)) }}
+          restore-keys: |
+            ${{ runner.os }}-tofu-${{ inputs.tofu_version }}-
+
+      - name: Non-mutating refresh-only drift detection
+        working-directory: ${{ inputs.stack_dir }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TF_PLUGIN_CACHE_DIR: /tmp/tofu-plugin-cache
+          CLOUDFLARE_API_TOKEN: ${{ secrets.cloudflare_api_token_plan }}
+          TF_VAR_cloudflare_account_id: ${{ secrets.cloudflare_account_id }}
+          EXTRA_TF_VAR_NAME: ${{ inputs.extra_tf_var_name }}
+          EXTRA_SECRET: ${{ secrets.extra_secret }}
+          STACK_DIR: ${{ inputs.stack_dir }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/tofu-plugin-cache
+          trap 'rm -f /tmp/drift.json' EXIT
+
+          if [ -n "${EXTRA_TF_VAR_NAME:-}" ] && [ -n "${EXTRA_SECRET:-}" ]; then
+            if [[ ! "${EXTRA_TF_VAR_NAME}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+              echo "::error::Invalid extra_tf_var_name: ${EXTRA_TF_VAR_NAME}"
+              exit 1
+            fi
+            export "TF_VAR_${EXTRA_TF_VAR_NAME}=${EXTRA_SECRET}"
+          fi
+
+          tofu init -lockfile=readonly -input=false
+          set +e
+          tofu plan -refresh-only -lock=true -detailed-exitcode -input=false -json-into=/tmp/drift.json
+          drift_exit=$?
+          set -e
+
+          if [ "$drift_exit" -eq 0 ]; then
+            echo "No drift detected in ${STACK_DIR}."
+            exit 0
+          fi
+          if [ "$drift_exit" -eq 1 ]; then
+            echo "::error::Drift check failed in ${STACK_DIR}."
+            exit 1
+          fi
+
+          drifted="$(jq -r 'select(.type == "resource_drift") | "- `" + .change.resource.addr + "` (" + (.change.action // "update") + ")"' /tmp/drift.json | sort -u)"
+          title="drift: ${STACK_DIR}"
+          body="Detected non-mutating state drift in \`${STACK_DIR}\` (${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})."$'\n\n'"${drifted}"
+          existing="$(gh issue list -R "${GITHUB_REPOSITORY}" --state open --search "\"${title}\" in:title" --json number --jq '.[0].number // empty')"
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" -R "${GITHUB_REPOSITORY}" --body "$body"
+          else
+            gh issue create -R "${GITHUB_REPOSITORY}" --title "$title" --body "$body"
+          fi
+          echo "::warning::Drift detected in ${STACK_DIR}."
+
+      - name: Notify Discord on failure
+        if: failure() && secrets.discord_webhook_url != ''
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.discord_webhook_url }}
+          STACK_DIR: ${{ inputs.stack_dir }}
+        run: |
+          set -euo pipefail
+          payload="$(jq -n \
+            --arg title "OpenTofu drift check failed: ${STACK_DIR}" \
+            --arg url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            '{embeds:[{title:$title,url:$url,color:16711680}]}')"
+          curl -fsS -H 'Content-Type: application/json' -X POST -d "$payload" "$DISCORD_WEBHOOK_URL"
+
+  lock-ops:
+    name: "Lock ops (${{ inputs.stack_dir }} / ${{ inputs.lock_action }})"
+    if: inputs.mode == 'lock-ops'
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ inputs.environment_apply }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Configure AWS credentials (RW OIDC)
+        if: secrets.aws_role_arn_apply != ''
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.aws_role_arn_apply }}
+          aws-region: ${{ inputs.aws_region }}
+          audience: sts.amazonaws.com
+
+      - name: Setup OpenTofu
+        uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: ${{ inputs.tofu_version }}
+          tofu_wrapper: false
+
+      - name: Inspect or force-unlock state
+        working-directory: ${{ inputs.stack_dir }}
+        env:
+          LOCK_ACTION: ${{ inputs.lock_action }}
+          LOCK_ID: ${{ inputs.lock_id }}
+        run: |
+          set -euo pipefail
+          tofu init -lockfile=readonly -input=false
+          case "$LOCK_ACTION" in
+            inspect)
+              tofu state pull | jq '{version, serial, lineage}'
+              ;;
+            force-unlock)
+              test -n "$LOCK_ID" || { echo "::error::lock_id is required for force-unlock"; exit 1; }
+              tofu force-unlock -force "$LOCK_ID"
+              ;;
+            *)
+              echo "::error::Invalid lock_action: $LOCK_ACTION"
+              exit 1
+              ;;
+          esac
